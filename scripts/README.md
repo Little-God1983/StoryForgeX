@@ -42,6 +42,14 @@ pushed; all checks and the tests stay. That is the build for a second PC, where 
 but not on the disk yet. When the version is installed already, the build goes into the next free folder
 beside it (`StoryForgeX-<version>-2`, `-3`, ...) and becomes the current one.
 
+### What a build needs on a fresh PC
+
+- git and the .NET 10 SDK.
+- For the tests: PowerShell 7 (`winget install --id Microsoft.PowerShell --source winget`) and Python, as
+  `python` on the PATH. Without PowerShell 7 the build stops at once and says so; without Python it stops
+  when the tests fail. `-SkipTests` builds without both.
+- ffmpeg is not needed. Without it, the tests that render a video are passed over.
+
 ### What else to know
 
 The app keeps its database, settings and reference files in `%LOCALAPPDATA%\StoryForgeX`, whichever

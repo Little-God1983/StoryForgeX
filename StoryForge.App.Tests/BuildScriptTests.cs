@@ -578,6 +578,48 @@ public sealed class BuildScriptTests
     }
 
     [Fact]
+    public void AVersionThatWasCurrent_IsNotCleaned_WhenItsMarkerNeverSaidFinished()
+    {
+        // The run that made it current died before the marker was written. The link says it is installed, until the next
+        // build moves the link on; the one after that took the folder for a half-built one.
+        using var repo = new FakeRepo("1.2.2.8");
+        Assert.Equal(0, repo.Build("-NoBump").ExitCode);
+        var first = repo.VersionFolder("1.2.2.8");
+        var marker = Path.Combine(first, "storyforgex-install.json");
+        File.WriteAllText(marker, Regex.Replace(File.ReadAllText(marker), "\"complete\":\\s*true", "\"complete\": false").Replace("abc1234", "def5678"));
+        Assert.False(FakeRepo.IsMarkedComplete(first));
+        File.WriteAllText(Path.Combine(first, "kept.txt"), "x");
+
+        Assert.Equal(0, repo.Build("-NoBump").ExitCode);
+        var result = repo.Build("-NoBump");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.True(File.Exists(Path.Combine(first, "kept.txt")));
+        Assert.True(FakeRepo.IsMarkedComplete(first));
+        // The rest of the marker stays: CodeSwitchX's Yard compares by its commit.
+        Assert.Contains("def5678", File.ReadAllText(marker));
+        Assert.Equal(repo.VersionFolder("1.2.2.8-3"), repo.CurrentLinkTarget);
+    }
+
+    [Fact]
+    public void ABuildOnAPcWithoutPwsh_StopsBeforeItBuilds_UnlessTheTestsAreLeftOut()
+    {
+        // build.cmd falls back to Windows PowerShell, but these tests start pwsh: on a fresh PC every build ended
+        // at "The test run failed", minutes later.
+        using var repo = new FakeRepo("1.2.2.8");
+
+        var stopped = repo.Build("-NoBump", before: "$env:FAKE_NO_PWSH = '1'");
+        var untested = repo.Build("-NoBump -SkipTests", before: "$env:FAKE_NO_PWSH = '1'");
+
+        Assert.Equal(1, stopped.ExitCode);
+        Assert.Contains("winget install --id Microsoft.PowerShell", stopped.Output);
+        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.ps1 -NoBump"));
+        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.ps1 -NoBump -SkipTests"));
+        Assert.True(untested.ExitCode == 0, untested.Output);
+        Assert.Single(repo.Calls, call => call.StartsWith("dotnet build"));
+    }
+
+    [Fact]
     public void ABuildWithoutABump_UsesTheFolderAnInterruptedOneLeft()
     {
         using var repo = new FakeRepo("1.2.2.8");
@@ -791,6 +833,8 @@ public sealed class BuildScriptTests
         Assert.Equal(1, result.ExitCode);
         Assert.Contains(message, result.Output);
         Assert.Contains("Settings > Yard", result.Output);
+        // The folder it suggests is on a drive every PC has. D:\StableVersion can be the one that just failed.
+        Assert.Contains($@"'{Environment.GetEnvironmentVariable("SystemDrive")}\StableVersion', 'User'", result.Output);
         Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
     }
 
@@ -867,6 +911,25 @@ public sealed class BuildScriptTests
             $"{FakeProcesses(running)}; (Get-OtherAppProcess -InstallRoot '{root}').ProcessId");
 
         Assert.Equal(["2"], Lines(result.Output));
+    }
+
+    [Fact]
+    public void AVersionFromAnotherRoot_IsFoundInsideTheNewRootToo()
+    {
+        // E:\StableVersion before, E:\ now. The old root's version is not directly under the new one, so it is none
+        // of the new root's versions - and it was left out here as well, because it runs from below that root.
+        using var temp = new TempFolder();
+        var running = new[]
+        {
+            Marked(Path.Combine(temp.Path, "StoryForgeX-1.2.2.9"), "1.2.2.9"),
+            Marked(Path.Combine(temp.Path, "StableVersion", "StoryForgeX-1.2.2.8"), "1.2.2.8"),
+        };
+
+        var result = Pwsh.RunCommon(
+            $"{FakeProcesses(running)}; (Get-AppProcess -AnyVersion -InstallRoot '{temp.Path}').ProcessId; 'this root'; " +
+            $"(Get-OtherAppProcess -InstallRoot '{temp.Path}').ProcessId; 'another root'");
+
+        Assert.Equal(["1", "this root", "2", "another root"], Lines(result.Output));
     }
 
     [Theory]
@@ -1117,6 +1180,23 @@ public sealed class BuildScriptTests
         var result = Cmd.Run($"/c \"\"{BuildCmd}\" {arguments}\"", ("STORYFORGEX_BUILD_PAUSE", setting));
 
         Assert.Equal(waits, result.Output.Contains(PauseLine));
+    }
+
+    [Fact]
+    public void ThePauseSettingOfWhoeverRunsTheTests_DoesNotReachThem()
+    {
+        // build.ps1 runs these tests. Started with STORYFORGEX_BUILD_PAUSE=never, it handed that on, and the
+        // tests of the wait failed.
+        var before = Environment.GetEnvironmentVariable("STORYFORGEX_BUILD_PAUSE");
+        Environment.SetEnvironmentVariable("STORYFORGEX_BUILD_PAUSE", "never");
+        try
+        {
+            Assert.Contains(PauseLine, Cmd.Run($"/c \"\"{BuildCmd}\" -Part nonsense\"").Output);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("STORYFORGEX_BUILD_PAUSE", before);
+        }
     }
 
     [Fact]
@@ -1386,6 +1466,12 @@ public sealed class BuildScriptTests
 
 
             # --- test fakes: nothing below reaches outside the test's own folder ---
+            if ($env:FAKE_NO_PWSH) {
+                function Get-Command {
+                    if ($args -contains 'pwsh') { return }
+                    Microsoft.PowerShell.Core\Get-Command @args
+                }
+            }
             function Write-FakeCall { param([string]$Line) Add-Content -LiteralPath '{{Log}}' -Value $Line }
             function git {
                 $global:LASTEXITCODE = 0
@@ -1450,7 +1536,7 @@ public sealed class BuildScriptTests
     internal static class Cmd
     {
         public static PwshResult Run(string arguments, params (string Name, string Value)[] environment) =>
-            Shell.Run("cmd.exe", arguments, stdin: "", environment);
+            Shell.Run("cmd.exe", arguments, stdin: "", [("STORYFORGEX_BUILD_PAUSE", null), .. environment]);
     }
 
     internal sealed record PwshResult(int ExitCode, string Output);
@@ -1491,7 +1577,7 @@ public sealed class BuildScriptTests
     {
         private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
 
-        public static PwshResult Run(string fileName, string arguments, string stdin, params (string Name, string Value)[] environment)
+        public static PwshResult Run(string fileName, string arguments, string stdin, params (string Name, string? Value)[] environment)
         {
             var start = new ProcessStartInfo(fileName, arguments)
             {
@@ -1503,7 +1589,12 @@ public sealed class BuildScriptTests
             };
             foreach (var (name, value) in environment)
             {
-                start.Environment[name] = value;
+                // No value: the child does not get the caller's either.
+                start.Environment.Remove(name);
+                if (value is not null)
+                {
+                    start.Environment[name] = value;
+                }
             }
 
             using var process = Process.Start(start)!;

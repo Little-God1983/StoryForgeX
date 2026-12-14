@@ -45,6 +45,8 @@ $script:RunAgain = '.\scripts\build.ps1'
 $script:NotBumped = ', and the version is not bumped'
 # A folder for a test build, as the messages suggest one. On the Windows drive, which every PC has.
 $script:OneOffExample = "$env:SystemDrive\Builds\$AppName-test"
+# The same for the stable root: a fixed D:\ could be the very drive that is missing.
+$script:RootExample = "$env:SystemDrive\StableVersion"
 
 function Write-Step { param([string]$Message) Write-Host ""; Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Note { param([string]$Message) Write-Host "    $Message" -ForegroundColor DarkGray }
@@ -78,8 +80,8 @@ $script:DefaultInstallRoot = Get-StableRoot $InstallRootVariable $DefaultInstall
 function Assert-StableRootSetting {
     if ($DefaultInstallRoot -match '^([A-Za-z]:[\\/]|[\\/]{2})') { return }
     Fail "The environment variable $InstallRootVariable says '$DefaultInstallRoot', which is not a full path." @(
-        "Set it to a folder such as D:\StableVersion: in CodeSwitchX under Settings > Yard, or with",
-        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', 'D:\StableVersion', 'User')"
+        "Set it to a folder such as ${RootExample}: in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')"
     )
 }
 
@@ -90,7 +92,7 @@ function Assert-InstallRootUsable {
     param([string]$InstallRoot)
     $hints = @(
         "Choose another folder for this PC: in CodeSwitchX under Settings > Yard, or with",
-        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', 'D:\StableVersion', 'User')",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')",
         "Nothing was built."
     )
     $top = [System.IO.Path]::GetPathRoot($InstallRoot)
@@ -318,10 +320,12 @@ function Get-AppProcess {
 
 # Stable versions that run from another root than this one: the stable folder was changed while the app was open. Found
 # by the marker and the name of the folder they run from. A Debug build and a one-off build are not among them.
+# Left out by process, not by folder: the new root can be a parent of the old one (E:\ after E:\StableVersion).
 function Get-OtherAppProcess {
     param([string]$InstallRoot = $DefaultInstallRoot)
+    $ours = @(Get-AppProcess -AnyVersion -InstallRoot $InstallRoot | ForEach-Object { $_.ProcessId })
     return @(Get-CimInstance Win32_Process -Filter "Name = '$AppExeName'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -and -not (Test-PathUnder $_.ExecutablePath $InstallRoot) } |
+        Where-Object { $_.ExecutablePath -and $ours -notcontains $_.ProcessId } |
         Where-Object {
             $folder = [System.IO.Path]::GetDirectoryName((Resolve-RealPath $_.ExecutablePath))
             $root   = [System.IO.Path]::GetDirectoryName($folder)
@@ -460,10 +464,10 @@ function Get-FreeVersionedInstallDir {
 # A stable build never republishes over a version folder that was made current. The current link and
 # the Start Menu shortcut move to the new folder before the bump is committed and pushed, so a bump
 # that is then lost hands out the same number again - and its folder is the one the shortcut opens,
-# perhaps with StoryForgeX running from it. A folder that never
-# became current - an interrupted publish, a link that could not be made - is neither, so build.ps1
-# still cleans that one; unless somebody started StoryForgeX from it by hand, in which case the clean
-# would stop at the locked exe with half the folder gone.
+# perhaps with StoryForgeX running from it. A folder that never became current - an interrupted publish, a
+# link that could not be made - is not installed (Test-StableInstalled), so build.ps1 still cleans that
+# one; unless somebody started StoryForgeX from it by hand, in which case the clean would stop at the locked
+# exe with half the folder gone.
 function Assert-StableTargetFree {
     param([string]$InstallDir, [string]$Version, [string]$Current)
     if (Test-StableInstalled $InstallDir) {
@@ -508,6 +512,17 @@ function Write-InstallMarker {
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDir $InstallMarkerName) -Encoding UTF8
 }
 
+# Marks a version that is current as finished. The run that made it current may have died between moving the link and
+# writing the marker. While the link points at it, that does not matter; once the link moves on, nothing else says that
+# the version is installed, and a -NoBump build would take its folder for a half-built one and clean it.
+function Complete-InstallMarker {
+    param([string]$InstallDir)
+    $marker = Read-InstallMarker $InstallDir
+    if ($null -eq $marker -or $marker.complete -eq $true -or -not (Test-StableInstalled $InstallDir)) { return }
+    $marker | Add-Member -NotePropertyName 'complete' -NotePropertyValue $true -Force
+    $marker | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDir $InstallMarkerName) -Encoding UTF8
+}
+
 function Test-DirectoryHasContent {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
@@ -547,6 +562,7 @@ function Set-CurrentLink {
             return $false
         }
         if ((Resolve-FullPath $existingTarget).TrimEnd('\') -ieq $targetPath) { return $true }
+        Complete-InstallMarker $existingTarget
         Remove-DirectoryLink $linkPath
     }
 

@@ -130,6 +130,17 @@ if (-not (Test-Path -LiteralPath $AppProject)) {
     Fail "Cannot find $AppProject." @("Run this script from a clone of the StoryForgeX repo.")
 }
 
+# The tests of these scripts start pwsh, whatever PowerShell runs this. A PC that has only Windows PowerShell would
+# build for minutes and then always end at "The test run failed".
+if (-not $SkipTests -and -not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+    Fail "The tests need PowerShell 7 (pwsh), and it is not on your PATH." @(
+        "Install it:  winget install --id Microsoft.PowerShell --source winget",
+        "A window that is open already does not see it, nor does CodeSwitchX: start them again, then run the build again:  $RunAgain",
+        "Or build without the tests:  $RunAgain -SkipTests",
+        "Nothing was built."
+    )
+}
+
 $current = Get-PropsVersion
 $version = ''
 if ($stable) {
