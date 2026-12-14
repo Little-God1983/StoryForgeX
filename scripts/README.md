@@ -1,8 +1,8 @@
 # Scripts
 
 The build script for StoryForge X. `build.ps1` (or double-click `build.cmd`) makes the next stable
-version in `E:\StableVersion`, the same way CodeSwitchX, ContentAutomatorX and RawCutX do. Full help:
-`Get-Help .\scripts\build.ps1 -Full`.
+version in `E:\StableVersion`, or in the folder this PC has set (below), the same way CodeSwitchX does.
+Full help: `Get-Help .\scripts\build.ps1 -Full`.
 
 ## build.ps1 / build.cmd
 
@@ -18,6 +18,31 @@ The stable build:
 Older versions stay beside the new one; delete them by hand when you like. The version is only
 written back once the publish succeeds, so the recorded number never runs ahead of a build that
 broke halfway through.
+
+### Another folder on this PC
+
+`E:\StableVersion` is the default. A PC without that drive names another folder in the user environment
+variable `STABLE_VERSION_ROOT`. Every app with these scripts goes by it. Set it in CodeSwitchX under
+Settings > Yard, or with:
+
+```powershell
+[Environment]::SetEnvironmentVariable('STABLE_VERSION_ROOT', 'D:\StableVersion', 'User')
+```
+
+The scripts read the saved value, so a terminal that was open before the change uses the new folder too.
+The build stops before it builds anything when the folder is on a drive this PC does not have, inside the
+repo, or on a drive that cannot hold a folder link (a network share, an exFAT drive), and when a real folder
+named `StoryForgeX` stands in it, such as a clone of this repo: that name is the link's. Versions that exist
+already are not moved.
+
+### The same version again: `-NoBump`
+
+`.\scripts\build.ps1 -NoBump` builds the latest `main` under the version it has. Nothing is committed or
+pushed; all checks and the tests stay. That is the build for a second PC, where the version is in the repo
+but not on the disk yet. When the version is installed already, the build goes into the next free folder
+beside it (`StoryForgeX-<version>-2`, `-3`, ...) and becomes the current one.
+
+### What else to know
 
 The app keeps its database, settings and reference files in `%LOCALAPPDATA%\StoryForgeX`, whichever
 version runs. A new version opens the same projects as the old one.
@@ -36,8 +61,9 @@ into a folder StoryForge X is running from: that build refuses to start until yo
 
 A stable folder that was made current is never republished over. If the bump of the last build was
 committed but not pushed (a rejected push, say), the next build stops and tells you to push it. If
-that commit is gone and the next number's folder already exists, the build stops and tells you to
-record that version by hand.
+that commit is gone and the next number's version is already installed, the build stops and tells you to
+record that version by hand. A version whose folder you deleted by hand is not installed any more, and
+can be built again.
 
 A `build.cmd` double-clicked in Explorer waits for a key when it ends, so the window stays readable.
 Started from PowerShell, Git Bash, an open Command Prompt or a task it only waits after a failure.
@@ -54,6 +80,7 @@ Research run. A publish that lacks either one stops the build before anything is
 | Parameter | What it does |
 |---|---|
 | `-Part major\|minor\|patch\|build` | Which part to bump. Default `build`: `0.1.0 -> 0.1.0.1`, the "another build of the same release" case. A release bump zeroes everything to its right and drops the fourth part: `0.1.0.4 -Part minor -> 0.2.0`. |
+| `-NoBump` | Build under the version as it is: no bump, no commit, no push. Not together with `-Part`. |
 | `-InstallDir <path>` | A one-off build into a folder of your own, from any branch. Must be outside the repo and the stable root. |
 | `-Clean` | With `-InstallDir`: wipe that folder first (only if it carries the marker). |
 | `-SkipTests` | Skip the test run (for when you just ran it). |
@@ -61,8 +88,9 @@ Research run. A publish that lacks either one stops the build before anything is
 
 ```powershell
 .\scripts\build.ps1                                                     # 0.1.0 -> 0.1.0.1, build, test, publish, commit, push
+.\scripts\build.ps1 -NoBump                                             # the latest main as 0.1.0.1 again, nothing committed or pushed
 .\scripts\build.ps1 -Part minor                                         # 0.1.0.1 -> 0.2.0, an actual release
-.\scripts\build.ps1 -InstallDir E:\Builds\StoryForgeX-test -SkipTests   # try this branch, repo untouched
+.\scripts\build.ps1 -InstallDir C:\Builds\StoryForgeX-test -SkipTests   # try this branch, repo untouched
 ```
 
 Tags stay manual. The script prints the command at the end:

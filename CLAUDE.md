@@ -87,8 +87,8 @@ PR shows no checks and the local full suite is the only gate.
 - **EF migrations** are generated (`Data/Migrations`, treated as generated code). Create them with
   `dotnet tool restore` then `dotnet ef migrations add <Name> --project StoryForge.Engine --output-dir Data/Migrations`.
   Never hand-edit an applied migration.
-- **`<Version>` in `Directory.Build.props`** is bumped only by `scripts/build.ps1` (stable build).
-  Don't edit it by hand; feature branches never bump it.
+- **`<Version>` in `Directory.Build.props`** is bumped only by `scripts/build.ps1` (stable build; with
+  `-NoBump` it stays). Don't edit it by hand; feature branches never bump it.
 - **`*.ps1`/`*.cmd` stay CRLF** (`.gitattributes`); `BuildScriptTests` cover the build script.
 - **`CS2001 … .g.cs could not be found`** on a WPF build means another process (VS Code's language
   server, Visual Studio) was building the same `obj` at once. Run the build again before debugging.
