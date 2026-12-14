@@ -422,6 +422,7 @@ public sealed class BuildScriptTests
         Assert.True(FakeRepo.IsMarkedComplete(folder));
         Assert.Equal(folder, repo.CurrentLinkTarget);
         Assert.Contains("shortcut " + repo.CurrentLink, repo.Calls);
+        Assert.Contains("Start it from the Start Menu", result.Output);
         Assert.Contains("git push --quiet origin main", repo.Calls);
         Assert.Equal(
             ["dotnet build StoryForgeX.slnx", "dotnet test StoryForgeX.slnx", "dotnet publish StoryForge.App.csproj"],
@@ -518,7 +519,7 @@ public sealed class BuildScriptTests
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains($"Could not remove the link {repo.CurrentLink}", result.Output);
-        Assert.Contains("build.ps1 -NoBump", result.Output);
+        Assert.Contains("build.cmd -NoBump", result.Output);
     }
 
     [Fact]
@@ -602,6 +603,31 @@ public sealed class BuildScriptTests
     }
 
     [Fact]
+    public void AMarkerThatCannotBeFinished_StopsTheBuildBeforeTheLinkMoves()
+    {
+        // Gone on from here, the version that was current would lose the one sign that it is installed.
+        using var repo = new FakeRepo("1.2.2.8");
+        Assert.Equal(0, repo.Build("-NoBump").ExitCode);
+        var first = repo.VersionFolder("1.2.2.8");
+        var marker = Path.Combine(first, "storyforgex-install.json");
+        File.WriteAllText(marker, """{ "app": "StoryForgeX", "version": "1.2.2.8", "complete": false }""");
+        File.SetAttributes(marker, FileAttributes.ReadOnly);
+        try
+        {
+            var result = repo.Build("-NoBump");
+
+            Assert.Equal(1, result.ExitCode);
+            Assert.Contains($"as finished in {marker} - ", result.Output);
+            Assert.Contains(Lines(result.Output), line => line.EndsWith(@":  .\scripts\build.cmd -NoBump"));
+            Assert.Equal(first, repo.CurrentLinkTarget);
+        }
+        finally
+        {
+            File.SetAttributes(marker, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
     public void ABuildOnAPcWithoutPwsh_StopsBeforeItBuilds_UnlessTheTestsAreLeftOut()
     {
         // build.cmd falls back to Windows PowerShell, but these tests start pwsh: on a fresh PC every build ended
@@ -613,8 +639,8 @@ public sealed class BuildScriptTests
 
         Assert.Equal(1, stopped.ExitCode);
         Assert.Contains("winget install --id Microsoft.PowerShell", stopped.Output);
-        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.ps1 -NoBump"));
-        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.ps1 -NoBump -SkipTests"));
+        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.cmd -NoBump"));
+        Assert.Contains(Lines(stopped.Output), line => line.EndsWith(@":  .\scripts\build.cmd -NoBump -SkipTests"));
         Assert.True(untested.ExitCode == 0, untested.Output);
         Assert.Single(repo.Calls, call => call.StartsWith("dotnet build"));
     }
@@ -666,37 +692,73 @@ public sealed class BuildScriptTests
         var result = repo.Build(arguments, before: failure.Replace("<folder>", repo.VersionFolder(version)));
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains(Lines(result.Output), line => line.EndsWith($@":  .\scripts\build.ps1 {arguments}"));
+        Assert.Contains(Lines(result.Output), line => line.EndsWith($@":  .\scripts\build.cmd {arguments}"));
         Assert.Equal(bumps, result.Output.Contains("the version is not bumped"));
         Assert.Equal("1.2.2.8", repo.Version);
+    }
+
+    [Theory]
+    [InlineData(@"C:\it's (a) test\", "\"C:\\it's (a) test\"")]
+    [InlineData(@"C:\it's $HOME", @"'C:\it''s $HOME'")]
+    [InlineData(@"D:\", "\"D:\\\"")]
+    public void AFolderInAPrintedCommand_IsQuotedForBothPrompts(string folder, string argument)
+    {
+        // A Command Prompt does not take single quotes off, and PowerShell changes a $ inside double ones.
+        var result = Pwsh.RunCommon($"Format-PathArgument '{folder.Replace("'", "''")}'");
+
+        Assert.Equal([argument], Lines(result.Output));
+    }
+
+    [Fact]
+    public void TheBackslashAtTheEndOfAFolder_DoesNotReachDotnet()
+    {
+        // Windows PowerShell hands "C:\a b\" over with the closing quote as part of the name.
+        using var repo = new FakeRepo("1.2.2.8");
+        var folder = Path.Combine(repo.Outside, "a test");
+
+        var result = repo.Build($"-InstallDir '{folder}\\'");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Contains($"published into {folder}", repo.Calls);
     }
 
     [Fact]
     public void AOneOffBuildThatStopped_NamesItsFolderInTheCommandToRunAgain()
     {
-        // Without its folder the same line would make a stable build.
+        // Without its folder the same line would make a stable build. The folder is given with a backslash at its end.
         using var repo = new FakeRepo("1.2.2.8");
-        var folder = Path.Combine(repo.Outside, "it's a test");
+        var folder = Path.Combine(repo.Outside, "it's a (test)");
 
         var result = repo.Build(
-            $"-InstallDir '{folder.Replace("'", "''")}' -Clean",
+            $"-InstallDir '{folder.Replace("'", "''")}\\' -Clean",
             before: $"$env:FAKE_RUNNING_FROM = '{Path.Combine(folder, "StoryForge.App.exe").Replace("'", "''")}'");
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains(Lines(result.Output), line => line.EndsWith($@":  .\scripts\build.ps1 -InstallDir '{folder.Replace("'", "''")}' -Clean"));
+        Assert.Contains(Lines(result.Output), line => line.EndsWith($@":  .\scripts\build.cmd -InstallDir ""{folder}"" -Clean"));
+
+        // The line as it is printed, typed into the PowerShell every PC has and then into a Command Prompt: it goes
+        // through build.cmd with every switch.
+        var command = Lines(result.Output).Single(line => line.EndsWith("-Clean")).Split(":  ")[^1];
+        var again = repo.TypedIntoWindowsPowerShell(command);
+
+        Assert.True(again.ExitCode == 0, again.Output);
+        Assert.True(File.Exists(Path.Combine(folder, "StoryForge.App.exe")));
+        Assert.Contains($"Cleaning {folder}", repo.TypedIntoCommandPrompt(command).Output);
+        Assert.Equal("1.2.2.8", repo.Version);
     }
 
     [Theory]
     [InlineData("-NoBump -Part build", "-NoBump and -Part do not go together")]
     [InlineData("-InstallDir ''", "-InstallDir is empty")]
     [InlineData("-InstallDir ' '", "-InstallDir is empty")]
+    [InlineData("-InstallDir '<outside>\\a b\" -Clean'", "-InstallDir holds a quote")]
     public void SwitchesThatCannotBeMeant_StopBeforeAnythingIsBuilt(string arguments, string message)
     {
         // -InstallDir $env:TEST_DIR with the variable unset passes an empty string. Read as "no folder
         // given", that is a full release: bump, publish, Start Menu, push.
         using var repo = new FakeRepo("1.2.2.8");
 
-        var result = repo.Build(arguments);
+        var result = repo.Build(arguments.Replace("<outside>", repo.Outside));
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains(message, result.Output);
@@ -799,6 +861,55 @@ public sealed class BuildScriptTests
         Assert.Equal([clone], Directory.GetFileSystemEntries(repo.Root));
     }
 
+    [Theory]
+    [InlineData("StoryForgeX", false)]
+    [InlineData("StoryForgeX-1.2.2.8", false)]
+    [InlineData(@"StoryForgeX-1.2.2.8\sub\deeper", false)]
+    [InlineData("OtherApp-1.0.0", false)]
+    [InlineData("", true)]
+    public void AStableRootInAnInstalledVersion_IsRefused_TheFolderAboveIsNot(string under, bool allowed)
+    {
+        // E:\StableVersion\StoryForgeX is easily set where E:\StableVersion was meant: the builds would lie inside an old
+        // version's folder, and go with it when it is deleted.
+        using var repo = new FakeRepo("1.2.2.8");
+        var root = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
+        var version = Marked(Path.Combine(root, "StoryForgeX-1.2.2.8"), "1.2.2.8");
+        var other = Directory.CreateDirectory(Path.Combine(root, "OtherApp-1.0.0")).FullName;
+        File.WriteAllText(Path.Combine(other, "otherapp-install.json"), "{}");
+        var chosen = under.Length == 0 ? root : Path.Combine(root, under);
+
+        var result = repo.Build(
+            "-NoBump",
+            before: $"New-Item -ItemType Junction -Path '{Path.Combine(root, "StoryForgeX")}' -Target '{version}' | Out-Null; {repo.SavedRoot(chosen)}");
+
+        if (allowed)
+        {
+            Assert.True(result.ExitCode == 0, result.Output);
+            return;
+        }
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("which is in an installed version", result.Output);
+        Assert.Contains($"holds the versions, such as {root}.", result.Output);
+        Assert.Contains("Settings > Yard", result.Output);
+        Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
+        Assert.Equal(2, Directory.GetFileSystemEntries(version).Length);
+    }
+
+    [Fact]
+    public void AnSdkThatDoesNotWork_StopsTheBuild()
+    {
+        // A PC with only the .NET runtime has a dotnet too. Its failure was printed as "[ok] .NET SDK".
+        using var repo = new FakeRepo("1.2.2.8");
+
+        var result = repo.Build("-NoBump", before: "$env:FAKE_NO_SDK = '1'");
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("dotnet --version failed (exit code 145). No SDKs were found.", result.Output);
+        Assert.DoesNotContain("[ok] .NET SDK", result.Output);
+        Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
+    }
+
     [Fact]
     public void TheTrialLink_IsTakenAwayAgain()
     {
@@ -813,19 +924,20 @@ public sealed class BuildScriptTests
 
     [Theory]
     [InlineData("StableVersion", "which is not a full path")]
-    [InlineData("D:StableVersion", "which is not a full path")]
-    [InlineData("<missing drive>", "this PC cannot open")]
+    [InlineData("<missing drive>:StableVersion", "which is not a full path")]
+    [InlineData(@"<missing drive>:\StableVersion", "this PC cannot open")]
     public void AStableRootThatCannotBeUsed_StopsBeforeAnythingIsBuilt(string root, string message)
     {
+        // Never a drive that is there: with the check gone, the build would be made on it, outside this test's folder.
         using var repo = new FakeRepo("1.2.2.8");
-        if (root == "<missing drive>")
+        if (root.StartsWith('<'))
         {
             if (MissingDrive() is not { } drive)
             {
                 return; // Every drive letter is taken: nothing to ask.
             }
 
-            root = drive + "StableVersion";
+            root = root.Replace("<missing drive>", drive[..1]);
         }
 
         var result = repo.Build("-NoBump", before: repo.SavedRoot(root));
@@ -851,7 +963,7 @@ public sealed class BuildScriptTests
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains($"This PC cannot open {drive}", result.Output);
-        Assert.Contains($"-InstallDir '{Environment.GetEnvironmentVariable("SystemDrive")}", result.Output);
+        Assert.Contains($"-InstallDir \"{Environment.GetEnvironmentVariable("SystemDrive")}", result.Output);
         Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
     }
 
@@ -889,6 +1001,21 @@ public sealed class BuildScriptTests
         var complete = lines.FindIndex(line => line.Contains("Build complete"));
         Assert.True(complete < lines.FindIndex(line => line.Contains(@"still running from D:\Old\StoryForgeX\StoryForge.App.exe")), result.Output);
         Assert.Contains("Close it before you start the new build", result.Output);
+    }
+
+    [Fact]
+    public void EveryDotnetCall_RunsFromTheRepo_WhereverTheBuildIsStarted()
+    {
+        // dotnet looks for global.json from the folder it runs in. Started from another repo, that one's file chose
+        // the SDK and the test runner.
+        using var repo = new FakeRepo("1.2.2.8");
+
+        var result = repo.Build("-NoBump", before: $"Set-Location '{repo.Outside}'; $env:FAKE_LOG_FOLDERS = '1'");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.Equal(
+            new[] { "--version", "build", "test", "publish" }.Select(verb => $"{verb} from {repo.Repo}"),
+            repo.Calls.Where(call => call.Contains(" from ")));
     }
 
     [Fact]
@@ -1027,6 +1154,9 @@ public sealed class BuildScriptTests
         Assert.Equal("1.2.2.9", repo.Version);
         Assert.Contains("git push --quiet origin main", repo.Calls);
         Assert.Contains("Start Menu shortcut could not be written", result.Output);
+        // The entry is not there, so the last line must not send anybody to it.
+        Assert.DoesNotContain("from the Start Menu", result.Output);
+        Assert.Contains("Start it: ", result.Output);
     }
 
     [Fact]
@@ -1392,7 +1522,11 @@ public sealed class BuildScriptTests
             Root = Directory.CreateDirectory(Path.Combine(_temp.Path, "stable")).FullName;
             Outside = Directory.CreateDirectory(Path.Combine(_temp.Path, "builds")).FullName;
             var scripts = Directory.CreateDirectory(Path.Combine(Repo, "scripts")).FullName;
-            File.Copy(Path.Combine(Pwsh.ScriptsFolder, "build.ps1"), Path.Combine(scripts, "build.ps1"));
+            foreach (var script in new[] { "build.ps1", "build.cmd", "_started-by-explorer.ps1" })
+            {
+                File.Copy(Path.Combine(Pwsh.ScriptsFolder, script), Path.Combine(scripts, script));
+            }
+
             // The root is put in where the script names its default, so what the script makes of it runs too. The variable
             // gets a name of this test's own: on a PC that has the real one set, the build would go to the real stable root.
             var common = Replaced(File.ReadAllText(Path.Combine(Pwsh.ScriptsFolder, "_common.ps1")), @"= 'E:\StableVersion'", $"= '{Root}'");
@@ -1452,9 +1586,24 @@ public sealed class BuildScriptTests
         public static bool IsMarkedComplete(string folder) =>
             Regex.IsMatch(File.ReadAllText(Path.Combine(folder, "storyforgex-install.json")), "\"complete\":\\s*true");
 
-        /// <summary>Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches.</summary>
+        /// <summary>
+        /// Runs the real build.ps1 against this repo. <paramref name="before"/> sets the fakes' switches. Run from the repo's
+        /// folder: a path that is not full, let through by mistake, then stays in this test's folder.
+        /// </summary>
         public PwshResult Build(string arguments = "", string before = "") =>
-            Pwsh.Run($"{Lookup}{before}\n& '{Path.Combine(Repo, "scripts", "build.ps1")}' {arguments}");
+            Pwsh.Run($"Set-Location '{Repo}'\n{Lookup}{before}\n& '{Path.Combine(Repo, "scripts", "build.ps1")}' {arguments}");
+
+        /// <summary>Runs <paramref name="command"/> as somebody types it into Windows PowerShell in this repo's folder.</summary>
+        public PwshResult TypedIntoWindowsPowerShell(string command) =>
+            Shell.Run(
+                "powershell",
+                "-NoProfile -NonInteractive -Command -",
+                $"Set-Location '{Repo}'\n{command}\nexit $LASTEXITCODE\n",
+                ("STORYFORGEX_BUILD_PAUSE", "never"));
+
+        /// <summary>Runs <paramref name="command"/> as somebody types it into a Command Prompt in this repo's folder.</summary>
+        public PwshResult TypedIntoCommandPrompt(string command) =>
+            Cmd.Run($"/c \"cd /d \"{Repo}\" && {command}\"", ("STORYFORGEX_BUILD_PAUSE", "never"));
 
         /// <summary>Runs <paramref name="command"/> after this repo's _common.ps1.</summary>
         public PwshResult RunCommon(string command, string before = "") =>
@@ -1487,11 +1636,14 @@ public sealed class BuildScriptTests
             }
             function dotnet {
                 $global:LASTEXITCODE = 0
+                if ($env:FAKE_LOG_FOLDERS) { Write-FakeCall "$($args[0]) from $PWD" }
+                if ($args[0] -eq '--version' -and $env:FAKE_NO_SDK) { $global:LASTEXITCODE = 145; return 'No SDKs were found.' }
                 if ($args[0] -eq '--version') { return '10.0.0-fake' }
                 Write-FakeCall "dotnet $($args[0]) $(Split-Path -Leaf $args[1])"
                 if ($args[0] -ne 'publish') { return }
                 Write-FakeCall "published with $($args[-1])"
                 $out = $args[[array]::IndexOf($args, '--output') + 1]
+                Write-FakeCall "published into $out"
                 foreach ($file in $RequiredFiles) {
                     if ($file -ne $env:FAKE_PUBLISH_SKIPS) { New-Item -ItemType File -Path (Join-Path $out $file) -Force | Out-Null }
                 }

@@ -52,19 +52,19 @@
     Leave the Start Menu shortcut as it is. A one-off -InstallDir build never writes it.
 
 .EXAMPLE
-    .\scripts\build.ps1
+    .\scripts\build.cmd
     The next stable version: bump, build, test, publish, commit, push.
 
 .EXAMPLE
-    .\scripts\build.ps1 -NoBump
+    .\scripts\build.cmd -NoBump
     The latest main as a stable build under the version it has; nothing is committed or pushed.
 
 .EXAMPLE
-    .\scripts\build.ps1 -Part minor
+    .\scripts\build.cmd -Part minor
     1.2.2.8 -> 1.3.0, for an actual release rather than another build of one.
 
 .EXAMPLE
-    .\scripts\build.ps1 -InstallDir C:\Builds\StoryForgeX-test -SkipTests
+    .\scripts\build.cmd -InstallDir C:\Builds\StoryForgeX-test -SkipTests
     Try this branch's build without touching the stable versions, the Start Menu or the repo.
 #>
 [CmdletBinding()]
@@ -85,6 +85,11 @@ param(
 if ($PSBoundParameters.ContainsKey('InstallDir') -and -not $InstallDir.Trim()) {
     Fail "-InstallDir is empty." @("Give it a folder, or leave it out. Nothing was built.")
 }
+# Through build.cmd, a backslash before the closing quote makes the quote part of the path, and every switch
+# behind it as well.
+if ($InstallDir -match '"') {
+    Fail "-InstallDir holds a quote: $InstallDir" @("Leave out the backslash at the end of the folder. Nothing was built.")
+}
 if ($NoBump -and $PSBoundParameters.ContainsKey('Part')) {
     Fail "-NoBump and -Part do not go together." @(
         "-Part says which part of the version to raise, -NoBump leaves the version as it is. Give one of them. Nothing was built."
@@ -100,12 +105,17 @@ $InstallRoot = Resolve-FullPath $DefaultInstallRoot
 # Two ways in: no -InstallDir means the next stable version, with everything that entails; an
 # -InstallDir is a one-off build that leaves the repo and the Start Menu alone.
 $stable = -not $PSBoundParameters.ContainsKey('InstallDir')
-if (-not $stable) { $InstallDir = Resolve-FullPath $InstallDir }
+if (-not $stable) {
+    # No backslash at the end (a drive root keeps its own): in a folder with a space, Windows PowerShell hands dotnet
+    # the quote behind it as part of the name, with every switch that follows.
+    $InstallDir = Resolve-FullPath $InstallDir
+    if ($InstallDir.Length -gt 3) { $InstallDir = $InstallDir.TrimEnd('\') }
+}
 # Only a stable build raises the version, and only without -NoBump.
 $bump = $stable -and -not $NoBump
 if (-not $bump) { $script:NotBumped = '' }
 # The switches this build was given, for the messages that ask to run it again (_common.ps1).
-if (-not $stable) { $script:RunAgain += " -InstallDir '$($InstallDir.Replace("'", "''"))'" }
+if (-not $stable) { $script:RunAgain += " -InstallDir $(Format-PathArgument $InstallDir)" }
 if ($NoBump) { $script:RunAgain += ' -NoBump' }
 if ($PSBoundParameters.ContainsKey('Part')) { $script:RunAgain += " -Part $Part" }
 if ($Clean) { $script:RunAgain += ' -Clean' }
@@ -124,7 +134,14 @@ Write-Step "Checking prerequisites"
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     Fail "The .NET SDK is not on your PATH." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
 }
-Write-Ok ".NET SDK $(dotnet --version)"
+$sdk = "$(Invoke-Dotnet @('--version'))".Trim()
+if ($LASTEXITCODE -ne 0 -or -not $sdk) {
+    Fail "The .NET SDK does not work here: dotnet --version failed (exit code $LASTEXITCODE). $sdk" @(
+        "Install the .NET 10 SDK from https://dotnet.microsoft.com/download, then run the build again:  $RunAgain",
+        "Nothing was built."
+    )
+}
+Write-Ok ".NET SDK $sdk"
 
 if (-not (Test-Path -LiteralPath $AppProject)) {
     Fail "Cannot find $AppProject." @("Run this script from a clone of the StoryForgeX repo.")
@@ -170,7 +187,7 @@ else {
     if (-not (Test-Path -LiteralPath $top)) {
         Fail "This PC cannot open $top, so nothing can be built into $InstallDir." @(
             "Give the test build a folder on a drive that is there, for example:",
-            "  .\scripts\build.ps1 -InstallDir '$OneOffExample'"
+            "  .\scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
         )
     }
     # FileVersion stays numeric, as Windows requires; only the product version carries the stamp.
@@ -198,7 +215,7 @@ if (-not $stable -and $inRoot.Count -gt 0) {
     Fail "-InstallDir must be outside the stable root ($($inRoot[0]))." @(
         "That folder holds the stable versions, which only build.ps1 without -InstallDir makes, from main.",
         "Put a one-off build somewhere else, for example:",
-        "  .\scripts\build.ps1 -InstallDir '$OneOffExample'"
+        "  .\scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
     )
 }
 
@@ -210,7 +227,7 @@ if ((Test-DirectoryHasContent $InstallDir) -and -not (Test-OurInstall $InstallDi
     Fail "$InstallDir already holds files that are not $what." @(
         "Not one of them was touched.",
         "Move that folder out of the way (delete it by hand if it is an old test build), or give the build a folder of its own:",
-        "  .\scripts\build.ps1 -InstallDir '$OneOffExample'"
+        "  .\scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
     )
 }
 
@@ -236,7 +253,7 @@ $versionArgs = @("-p:Version=$version")
 
 Write-Step "Building (Release)"
 Write-Note "warnings are errors in this repo, so a warning will stop the build"
-dotnet build $Solution --configuration Release --nologo -v minimal @versionArgs
+Invoke-Dotnet (@('build', $Solution, '--configuration', 'Release', '--nologo', '-v', 'minimal') + $versionArgs)
 if ($LASTEXITCODE -ne 0) {
     Fail "The build failed (exit code $LASTEXITCODE)." $buildFailedHints
 }
@@ -246,7 +263,7 @@ if ($SkipTests) {
 }
 else {
     Write-Step "Running tests"
-    dotnet test $Solution --configuration Release --no-build --nologo -v minimal
+    Invoke-Dotnet @('test', $Solution, '--configuration', 'Release', '--no-build', '--nologo', '-v', 'minimal')
     if ($LASTEXITCODE -ne 0) {
         Fail "The test run failed (exit code $LASTEXITCODE)." @(
             @("Nothing was published.") + @($buildFailedHints | Select-Object -Skip 1)
@@ -299,7 +316,7 @@ Write-InstallMarker -InstallDir $InstallDir -Version $version
 Write-Step "Publishing"
 # Framework-dependent, for this machine's kind of Windows: without a runtime the SDK also copies the
 # SQLite natives for Linux and macOS, which nothing here ever loads.
-dotnet publish $AppProject --configuration Release --runtime win-x64 --self-contained false --output $InstallDir --nologo -v minimal @versionArgs
+Invoke-Dotnet (@('publish', $AppProject, '--configuration', 'Release', '--runtime', 'win-x64', '--self-contained', 'false', '--output', $InstallDir, '--nologo', '-v', 'minimal') + $versionArgs)
 if ($LASTEXITCODE -ne 0) {
     Fail "The publish failed (exit code $LASTEXITCODE)." $buildFailedHints
 }
@@ -322,6 +339,7 @@ Write-Ok "published to $InstallDir"
 # having to change.
 $shortcutDir = $InstallDir
 $running = @()
+$inStartMenu = $false
 if ($stable) {
     Write-Step "Making $version the current version"
     if (Set-CurrentLink -InstallRoot $InstallRoot -Target $InstallDir) {
@@ -346,6 +364,7 @@ if ($stable) {
         # would never be recorded, and the next run would refuse this number as already published.
         try {
             $linkPath = Write-StartMenuShortcut $shortcutDir
+            $inStartMenu = $true
             Write-Ok "Start Menu shortcut at $linkPath"
             Write-Note "right-click it in the Start Menu and choose 'Pin to taskbar'"
         }
@@ -380,8 +399,8 @@ foreach ($proc in $running) {
     Write-Warn "StoryForgeX is still running from $($proc.ExecutablePath) (PID $($proc.ProcessId)) - the old build."
     Write-Warn "Close it before you start $newBuild - both use the same database."
 }
-if ($stable -and -not $NoShortcut) { Write-Host "  Start it from the Start Menu (StoryForge X), or: " -NoNewline }
-else                               { Write-Host "  Start it: " -NoNewline }
+if ($inStartMenu) { Write-Host "  Start it from the Start Menu (StoryForge X), or: " -NoNewline }
+else              { Write-Host "  Start it: " -NoNewline }
 Write-Host $exePath -ForegroundColor White
 if ($bump) {
     Write-Note "tag it if this is a release:  git tag v$version; git push origin v$version"

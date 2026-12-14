@@ -39,8 +39,9 @@ $script:ShortcutName       = 'StoryForge X.lnk'
 $script:InstallMarkerName = 'storyforgex-install.json'
 
 # How to run this same build again, said in full wherever a message asks for that. build.ps1 adds the switches it was
-# given: without -NoBump, the next run would raise the version and push it.
-$script:RunAgain = '.\scripts\build.ps1'
+# given: without -NoBump, the next run would raise the version and push it. build.cmd, because Windows does not run a
+# .ps1 file typed at a prompt until that is allowed, and a fresh PC does not allow it.
+$script:RunAgain = '.\scripts\build.cmd'
 # What a stop after the publish adds about the version. build.ps1 empties it for a build that raises none.
 $script:NotBumped = ', and the version is not bumped'
 # A folder for a test build, as the messages suggest one. On the Windows drive, which every PC has.
@@ -103,6 +104,17 @@ function Assert-InstallRootUsable {
         Fail "Stable builds go to $InstallRoot, which is inside the repo ($RepoRoot)." (
             @("Publishing into the repo makes every later build copy the last build into itself.") + $hints)
     }
+    # <root>\<App> is easily set where <root> was meant. The builds would then lie inside an installed version. Every app's
+    # marker ends in -install.json, and the real path is walked, as that folder is a link to the version.
+    $folder = Resolve-RealPath $InstallRoot
+    while ($folder) {
+        $marker = @(Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -Force -ErrorAction SilentlyContinue)[0]
+        if ($marker) {
+            Fail "Stable builds go to $InstallRoot, which is in an installed version: $($marker.FullName) is there." (
+                @("The folder to choose is the one that holds the versions, such as $([System.IO.Path]::GetDirectoryName($folder)).") + $hints)
+        }
+        $folder = [System.IO.Path]::GetDirectoryName($folder.TrimEnd('\'))
+    }
     $current = Get-CurrentLinkPath $InstallRoot
     if ((Test-Path -LiteralPath $current) -and -not (Get-DirectoryLinkTarget $current)) {
         Fail "Stable builds go to $InstallRoot, and $current is a folder of its own there, not the link to the newest version." (
@@ -125,6 +137,16 @@ function Assert-InstallRootUsable {
             "Nothing was built."
         )
     }
+}
+
+# A path as it is typed behind a switch. In double quotes, which PowerShell and a Command Prompt both take off;
+# in single quotes only a path PowerShell would change inside double ones. Without a backslash at its end:
+# on the way through build.cmd, \" would be a quote in the path.
+function Format-PathArgument {
+    param([string]$Path)
+    if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
+    if ($Path -match '[$`]') { return "'" + $Path.Replace("'", "''") + "'" }
+    return '"' + $Path + '"'
 }
 
 # Absolute path, with no requirement that it already exists.
@@ -348,6 +370,15 @@ function Invoke-Git {
     finally { $ErrorActionPreference = $previous }
 }
 
+# dotnet, run from the repo's own folder. It looks for global.json from the folder it runs in: started from another
+# repo, that one's file would choose the SDK and the test runner here. Check $LASTEXITCODE afterwards.
+function Invoke-Dotnet {
+    param([string[]]$Arguments)
+    Push-Location -LiteralPath $RepoRoot
+    try { & dotnet @Arguments }
+    finally { Pop-Location }
+}
+
 # The short commit of HEAD, or '' when git is missing or this is no checkout.
 function Get-HeadCommit {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return '' }
@@ -562,7 +593,14 @@ function Set-CurrentLink {
             return $false
         }
         if ((Resolve-FullPath $existingTarget).TrimEnd('\') -ieq $targetPath) { return $true }
-        Complete-InstallMarker $existingTarget
+        try { Complete-InstallMarker $existingTarget }
+        catch {
+            Fail "Could not mark the version that was current as finished in $(Join-Path $existingTarget $InstallMarkerName) - $($_.Exception.Message)" @(
+                "$linkPath still opens that version.",
+                "$targetPath is published but not current$NotBumped; the next run rebuilds it.",
+                "If that file is read-only, or something holds it (a virus scanner), change that. Then run the build again:  $RunAgain"
+            )
+        }
         Remove-DirectoryLink $linkPath
     }
 
@@ -699,7 +737,7 @@ function Assert-ReleaseReady {
             "Merge the branch, then:  git checkout $ReleaseBranch; git pull",
             "and run the build again:  $RunAgain",
             "To try this branch's build, give it a folder of its own outside $DefaultInstallRoot - nothing is bumped or pushed:",
-            "  .\scripts\build.ps1 -InstallDir '$OneOffExample'"
+            "  .\scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
         )
     }
 

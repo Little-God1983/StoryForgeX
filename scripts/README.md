@@ -6,6 +6,9 @@ Full help: `Get-Help .\scripts\build.ps1 -Full`.
 
 ## build.ps1 / build.cmd
 
+Type `build.cmd`, not `build.ps1`: it takes the same switches, and Windows does not run a `.ps1` file typed
+at a prompt until that is allowed, which a fresh PC does not.
+
 The stable build:
 
 1. Bumps the version.
@@ -26,18 +29,21 @@ variable `STABLE_VERSION_ROOT`. Every app with these scripts goes by it. Set it 
 Settings > Yard, or with:
 
 ```powershell
-[Environment]::SetEnvironmentVariable('STABLE_VERSION_ROOT', 'D:\StableVersion', 'User')
+[Environment]::SetEnvironmentVariable('STABLE_VERSION_ROOT', 'C:\StableVersion', 'User')
 ```
 
 The scripts read the saved value, so a terminal that was open before the change uses the new folder too.
 The build stops before it builds anything when the folder is on a drive this PC does not have, inside the
 repo, or on a drive that cannot hold a folder link (a network share, an exFAT drive), and when a real folder
-named `StoryForgeX` stands in it, such as a clone of this repo: that name is the link's. Versions that exist
-already are not moved.
+named `StoryForgeX` stands in it, such as a clone of this repo: that name is the link's. The folder to set is the one that holds the versions;
+a version itself, or the link to it, is refused too. Versions that exist already are not moved.
+
+After the first build into the new folder, unpin StoryForge X from the taskbar and pin it again from the
+Start Menu: an old pin keeps opening the version in the old folder.
 
 ### The same version again: `-NoBump`
 
-`.\scripts\build.ps1 -NoBump` builds the latest `main` under the version it has. Nothing is committed or
+`.\scripts\build.cmd -NoBump` builds the latest `main` under the version it has. Nothing is committed or
 pushed; all checks and the tests stay. That is the build for a second PC, where the version is in the repo
 but not on the disk yet. When the version is installed already, the build goes into the next free folder
 beside it (`StoryForgeX-<version>-2`, `-3`, ...) and becomes the current one.
@@ -95,10 +101,10 @@ Research run. A publish that lacks either one stops the build before anything is
 | `-NoShortcut` | Leave the Start Menu shortcut as it is. |
 
 ```powershell
-.\scripts\build.ps1                                                     # 0.1.0 -> 0.1.0.1, build, test, publish, commit, push
-.\scripts\build.ps1 -NoBump                                             # the latest main as 0.1.0.1 again, nothing committed or pushed
-.\scripts\build.ps1 -Part minor                                         # 0.1.0.1 -> 0.2.0, an actual release
-.\scripts\build.ps1 -InstallDir C:\Builds\StoryForgeX-test -SkipTests   # try this branch, repo untouched
+.\scripts\build.cmd                                                     # 0.1.0 -> 0.1.0.1, build, test, publish, commit, push
+.\scripts\build.cmd -NoBump                                             # the latest main as 0.1.0.1 again, nothing committed or pushed
+.\scripts\build.cmd -Part minor                                         # 0.1.0.1 -> 0.2.0, an actual release
+.\scripts\build.cmd -InstallDir C:\Builds\StoryForgeX-test -SkipTests   # try this branch, repo untouched
 ```
 
 Tags stay manual. The script prints the command at the end:
