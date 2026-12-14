@@ -16,13 +16,17 @@ $script:AppProject = Join-Path $RepoRoot 'StoryForge.App\StoryForge.App.csproj'
 # Every stable build gets a folder of its own under this root, named after the app and the version it
 # was built at: E:\StableVersion\StoryForgeX-1.2.2.9. Older versions stay beside it. The version is the
 # <Version> element in Directory.Build.props - the one place it lives - and build.ps1 moves it on,
-# commits that one file and pushes main, so the number in the repo always names a build that exists on
-# disk. E:\StableVersion\StoryForgeX is a junction to the newest one.
+# commits that one file and pushes main, so the number in the repo always names a build that was made.
+# With -NoBump the number stays as it is, and a folder that is taken gets a -2, -3, ... behind it.
+# E:\StableVersion\StoryForgeX is a junction to the newest one.
 #
 # The app keeps its database, settings and reference files in %LOCALAPPDATA%\StoryForgeX whichever
 # folder it runs from, so an install folder holds program files only.
 $script:AppName            = 'StoryForgeX'
 $script:DefaultInstallRoot = 'E:\StableVersion'
+# The user environment variable that names another stable root on this PC, for all the apps' scripts at once (#96).
+# CodeSwitchX sets it in Settings > Yard, and its Yard reads this line and the one above as plain text.
+$script:InstallRootVariable = 'STABLE_VERSION_ROOT'
 $script:ReleaseBranch      = 'main'
 $script:PropsPath          = Join-Path $RepoRoot 'Directory.Build.props'
 $script:AppExeName         = 'StoryForge.App.exe'
@@ -33,6 +37,17 @@ $script:ShortcutName       = 'StoryForge X.lnk'
 # build.ps1 drops this in the install folder. Nothing is ever deleted from a folder that does
 # not carry it, so a mistyped -InstallDir cannot take out a neighbouring release.
 $script:InstallMarkerName = 'storyforgex-install.json'
+
+# How to run this same build again, said in full wherever a message asks for that. build.ps1 adds the switches it was
+# given: without -NoBump, the next run would raise the version and push it. build.cmd, because Windows does not run a
+# .ps1 file typed at a prompt until that is allowed, and a fresh PC does not allow it.
+$script:RunAgain = '.\scripts\build.cmd'
+# What a stop after the publish adds about the version. build.ps1 empties it for a build that raises none.
+$script:NotBumped = ', and the version is not bumped'
+# A folder for a test build, as the messages suggest one. On the Windows drive, which every PC has.
+$script:OneOffExample = "$env:SystemDrive\Builds\$AppName-test"
+# The same for the stable root: a fixed D:\ could be the very drive that is missing.
+$script:RootExample = "$env:SystemDrive\StableVersion"
 
 function Write-Step { param([string]$Message) Write-Host ""; Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Note { param([string]$Message) Write-Host "    $Message" -ForegroundColor DarkGray }
@@ -46,6 +61,95 @@ function Fail {
     foreach ($hint in $Hints) { Write-Host "        $hint" -ForegroundColor Yellow }
     Write-Host ""
     exit 1
+}
+
+# The stable root of this PC: what the user environment variable says, else the default. Only the saved value counts,
+# never this process's copy of it: a terminal or an app that was open before the variable changed, or was taken away,
+# still hands its old copy down, and the build would go to another folder than the one CodeSwitchX's Yard looks in.
+function Get-StableRoot {
+    param([string]$Variable, [string]$Default)
+    $saved = "$([Environment]::GetEnvironmentVariable($Variable, 'User'))".Trim()
+    if ($saved) { return $saved }
+    return $Default
+}
+# The root without the variable is kept: builds made before it was set are still there, so it stays closed to one-off builds.
+$script:BuiltInInstallRoot = $DefaultInstallRoot
+$script:DefaultInstallRoot = Get-StableRoot $InstallRootVariable $DefaultInstallRoot
+
+# A variable that names no full path would mean another folder for every folder the script is run from. Asked by
+# build.ps1, not while this file loads: an exit in a dot-sourced file need not end the script.
+function Assert-StableRootSetting {
+    if ($DefaultInstallRoot -match '^([A-Za-z]:[\\/]|[\\/]{2})') { return }
+    Fail "The environment variable $InstallRootVariable says '$DefaultInstallRoot', which is not a full path." @(
+        "Set it to a folder such as ${RootExample}: in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')"
+    )
+}
+
+# Before anything is built: the root has to be there, outside the repo, and on a drive that can hold the current link.
+# A network share and an exFAT drive cannot hold a junction, and without this every build would build, test and publish
+# and only then fail. So one is made and taken away again.
+function Assert-InstallRootUsable {
+    param([string]$InstallRoot)
+    $hints = @(
+        "Choose another folder for this PC: in CodeSwitchX under Settings > Yard, or with",
+        "  [Environment]::SetEnvironmentVariable('$InstallRootVariable', '$RootExample', 'User')",
+        "Nothing was built."
+    )
+    $top = [System.IO.Path]::GetPathRoot($InstallRoot)
+    if (-not (Test-Path -LiteralPath $top)) {
+        Fail "Stable builds go to $InstallRoot, and this PC cannot open $top." $hints
+    }
+    if (Test-PathUnder $InstallRoot $RepoRoot -OrEqual) {
+        Fail "Stable builds go to $InstallRoot, which is inside the repo ($RepoRoot)." (
+            @("Publishing into the repo makes every later build copy the last build into itself.") + $hints)
+    }
+    # <root>\<App> is easily set where <root> was meant. The builds would then lie inside an installed version. Any app's
+    # version counts: the marker of each of these build scripts ends like this and says when it was installed. The real
+    # path is walked, as that folder is a link to the version.
+    $folder = Resolve-RealPath $InstallRoot
+    while ($folder) {
+        $marker = Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -ErrorAction SilentlyContinue |
+            Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match '"installedAt"' }
+        if ($marker) {
+            Fail "Stable builds go to $InstallRoot, and $folder is an installed version itself." (
+                @("Name the folder the versions are in, not one of them: deleting that version would delete every build in it.") + $hints)
+        }
+        $folder = [System.IO.Path]::GetDirectoryName($folder.TrimEnd('\'))
+    }
+    $current = Get-CurrentLinkPath $InstallRoot
+    if ((Test-Path -LiteralPath $current) -and -not (Get-DirectoryLinkTarget $current)) {
+        Fail "Stable builds go to $InstallRoot, and $current is a folder of its own there, not the link to the newest version." (
+            @("With a root such as D:\Repos it is a clone of this repo. The link could not be made, and the Yard would not see the build.") + $hints)
+    }
+    $probe = Join-Path $InstallRoot "$AppName-link-test-$PID"
+    try {
+        # Not New-Item: Windows PowerShell 5.1 refuses a drive root there, also one that exists.
+        [System.IO.Directory]::CreateDirectory($InstallRoot) | Out-Null
+        New-Item -ItemType Junction -Path $probe -Target $InstallRoot | Out-Null
+    }
+    catch {
+        Fail "Stable builds go to $InstallRoot, and no folder link can be made there - $($_.Exception.Message)" (
+            @("The Start Menu entry opens the newest version through such a link. A network share and an exFAT drive cannot hold one.") + $hints)
+    }
+    try { Remove-DirectoryLink $probe }
+    catch {
+        Fail "The trial link $probe could not be removed - $($_.Exception.Message)" @(
+            "Delete that link by hand (the link only, it points at the folder it is in), then run the build again:  $RunAgain",
+            "Nothing was built."
+        )
+    }
+}
+
+# A path as it is typed behind a switch. In double quotes, which PowerShell and a Command Prompt both take off;
+# in single quotes only a path PowerShell would change inside double ones. Without a backslash at its end:
+# on the way through build.cmd, \" would be a quote in the path.
+function Format-PathArgument {
+    param([string]$Path)
+    if ($Path.Length -le 3) { return $Path }   # C:\ keeps its backslash: C: alone is the current folder there
+    $Path = $Path.TrimEnd('\')
+    if ($Path -match '[$`]') { return "'" + $Path.Replace("'", "''") + "'" }
+    return '"' + $Path + '"'
 }
 
 # Absolute path, with no requirement that it already exists.
@@ -201,6 +305,21 @@ function Test-PathUnder {
     return $false
 }
 
+# True for a path inside one of our versioned folders: directly under the root, named after the app with a dash and
+# nothing but a version number behind it - plus the -2, -3, ... of a build without a bump - and with our marker in it.
+# Not a neighbour whose name starts the same way: StoryForgeX-backup, StoryForgeX-1.2.2.9-copy. The marker is asked for
+# because a worktree of this repo can have a version's name too (D:\Repos\StoryForgeX-1.3.0), and its Debug build is not
+# a stable one.
+function Test-VersionedInstallPath {
+    param([string]$Path, [string]$InstallRoot)
+    $realRoot = (Resolve-RealPath $InstallRoot).TrimEnd('\') + '\'
+    $realPath = Resolve-RealPath $Path
+    if (-not $realPath.StartsWith($realRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $folder = $realPath.Substring($realRoot.Length).Split('\')[0]
+    if ($folder -notmatch ('^' + [regex]::Escape($AppName) + '-\d+(\.\d+){2,3}(-\d+)?$')) { return $false }
+    return Test-OurInstall ($realRoot + $folder)
+}
+
 # StoryForgeX processes started from this install folder. With -AnyVersion, every one started from a
 # versioned folder under the root or through the current link - "the stable build". A Debug build
 # from the repo is never among them.
@@ -211,19 +330,32 @@ function Get-AppProcess {
     # Windows reports the exe path the way the process was started - through an 8.3 name, a
     # junction, a subst drive - so real paths are compared, never the spelling.
     if ($AnyVersion) {
-        # Exactly our folders, not a neighbour whose name happens to start the same way
-        # (StoryForgeX_old, StoryForgeX-backup): the current link itself, or a versioned folder, which
-        # always has a dash and nothing but a version number after the app name (StoryForgeX-1.2.2.9,
-        # not StoryForgeX-1.2.2.9-copy).
-        $current   = Get-CurrentLinkPath $InstallRoot
-        $versioned = '^' + [regex]::Escape((Join-Path (Resolve-RealPath $InstallRoot) $AppName) + '-') + '\d+(\.\d+){2,3}\\'
+        # Exactly our folders: the current link itself, or a versioned folder. A real folder with the
+        # link's name is not our link: with a root such as D:\Repos it is a clone of this repo, and the
+        # Debug build running from it is not a stable one.
+        $current = Get-CurrentLinkPath $InstallRoot
+        $isLink  = (Get-DirectoryLinkTarget $current) -or -not (Test-Path -LiteralPath $current)
         return @($all | Where-Object {
-            (Test-PathUnder $_.ExecutablePath $current) -or
-            ((Resolve-RealPath $_.ExecutablePath) -match $versioned)
+            ($isLink -and (Test-PathUnder $_.ExecutablePath $current)) -or (Test-VersionedInstallPath $_.ExecutablePath $InstallRoot)
         })
     }
-    $exePath = Join-Path (Resolve-FullPath $InstallDir) $AppExeName
+    $exePath = [System.IO.Path]::Combine((Resolve-FullPath $InstallDir), $AppExeName)
     return @($all | Where-Object { Test-SamePath $_.ExecutablePath $exePath })
+}
+
+# Stable versions that run from another root than this one: the stable folder was changed while the app was open. Found
+# by the marker and the name of the folder they run from. A Debug build and a one-off build are not among them.
+# Left out by process, not by folder: the new root can be a parent of the old one (E:\ after E:\StableVersion).
+function Get-OtherAppProcess {
+    param([string]$InstallRoot = $DefaultInstallRoot)
+    $ours = @(Get-AppProcess -AnyVersion -InstallRoot $InstallRoot | ForEach-Object { $_.ProcessId })
+    return @(Get-CimInstance Win32_Process -Filter "Name = '$AppExeName'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and $ours -notcontains $_.ProcessId } |
+        Where-Object {
+            $folder = [System.IO.Path]::GetDirectoryName((Resolve-RealPath $_.ExecutablePath))
+            $root   = [System.IO.Path]::GetDirectoryName($folder)
+            $root -and (Test-VersionedInstallPath $folder $root) -and -not (Test-OurInstall $folder -OneOff)
+        })
 }
 
 # git with this script's error handling switched off for the call. Windows PowerShell 5.1, which the .cmd
@@ -239,6 +371,25 @@ function Invoke-Git {
         else        { & git -C $RepoRoot @Arguments }
     }
     finally { $ErrorActionPreference = $previous }
+}
+
+# dotnet, run from the repo's own folder. It looks for global.json from the folder it runs in: started from another
+# repo, that one's file would choose the SDK and the test runner here. Check $LASTEXITCODE afterwards.
+function Invoke-Dotnet {
+    param([string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'   # this function's own: Windows PowerShell makes an error of redirected stderr
+    Push-Location -LiteralPath $RepoRoot
+    try { & dotnet @Arguments }
+    finally { Pop-Location }
+}
+
+# The branch and the commit the repo is on. Asked before and after the build, which takes minutes: another window can
+# commit or switch branch meanwhile. The full commit: git makes the short one longer when the repo grows.
+function Get-CheckedOut {
+    return [pscustomobject]@{
+        Branch = "$(Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD') -Quiet)".Trim()
+        Commit = "$(Invoke-Git @('rev-parse', 'HEAD') -Quiet)".Trim()
+    }
 }
 
 # The short commit of HEAD, or '' when git is missing or this is no checkout.
@@ -284,7 +435,7 @@ function Get-DirectoryLinkTarget {
 # another app's.
 function Read-InstallMarker {
     param([string]$InstallDir)
-    $path = Join-Path $InstallDir $InstallMarkerName
+    $path = [System.IO.Path]::Combine($InstallDir, $InstallMarkerName)
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try { $marker = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json }
     catch { return $null }
@@ -320,29 +471,62 @@ function Test-InstallCurrent {
     return (Test-SamePath $target $InstallDir)
 }
 
+# True for a version that is installed: its program is there, and it was made current. The marker says so, or the
+# link itself, for a run that died between moving the link and marking the folder. The program is asked for because the
+# link outlives a folder deleted by hand: without it, a version that is gone was refused as "already published".
+function Test-StableInstalled {
+    param([string]$InstallDir)
+    if (-not (Test-Path -LiteralPath ([System.IO.Path]::Combine($InstallDir, $AppExeName)) -PathType Leaf)) { return $false }
+    return (Test-InstallComplete $InstallDir) -or (Test-InstallCurrent $InstallDir)
+}
+
+# Takes the current link away when it points at this folder and the version is not installed there any more. It opens
+# nothing as it is, and left in place it would make a rebuild that stops half-way count as installed.
+function Remove-DeadCurrentLink {
+    param([string]$InstallDir)
+    if (-not (Test-InstallCurrent $InstallDir) -or (Test-StableInstalled $InstallDir)) { return }
+    Remove-DirectoryLink (Get-CurrentLinkPath (Split-Path -Parent $InstallDir))
+}
+
+# The folder for a build under a version that may be installed already (-NoBump): the version's own folder, else the
+# first of <folder>-2, <folder>-3, ... that nothing is installed in, nobody runs from, and no one else's files are in.
+# A folder an interrupted build left is free: build.ps1 cleans it.
+function Get-FreeVersionedInstallDir {
+    param([string]$InstallRoot, [string]$Version)
+    $first = Get-VersionedInstallDir -InstallRoot $InstallRoot -Version $Version
+    $dir = $first
+    $number = 1
+    while ((Test-StableInstalled $dir) -or
+        ((Test-DirectoryHasContent $dir) -and -not (Test-OurInstall $dir)) -or
+        (@(Get-AppProcess $dir).Count -gt 0)) {
+        $number++
+        $dir = "$first-$number"
+    }
+    return $dir
+}
+
 # A stable build never republishes over a version folder that was made current. The current link and
 # the Start Menu shortcut move to the new folder before the bump is committed and pushed, so a bump
 # that is then lost hands out the same number again - and its folder is the one the shortcut opens,
-# perhaps with StoryForgeX running from it. Both signs are asked, the marker and the link itself, so a
-# run that died between moving the link and marking the folder is still caught. A folder that never
-# became current - an interrupted publish, a link that could not be made - is neither, so build.ps1
-# still cleans that one; unless somebody started StoryForgeX from it by hand, in which case the clean
-# would stop at the locked exe with half the folder gone.
+# perhaps with StoryForgeX running from it. A folder that never became current - an interrupted publish, a
+# link that could not be made - is not installed (Test-StableInstalled), so build.ps1 still cleans that
+# one; unless somebody started StoryForgeX from it by hand, in which case the clean would stop at the locked
+# exe with half the folder gone.
 function Assert-StableTargetFree {
     param([string]$InstallDir, [string]$Version, [string]$Current)
-    if ((Test-InstallComplete $InstallDir) -or (Test-InstallCurrent $InstallDir)) {
+    if (Test-StableInstalled $InstallDir) {
         Fail "$Version is already published in $InstallDir." @(
             "A finished stable folder is never republished over - it may be the version the Start Menu opens right now.",
             "Directory.Build.props still says $Current, so the bump of the run that built it never reached origin.",
             "Record it by hand - set <Version> to $Version in Directory.Build.props, commit that and push $ReleaseBranch",
-            "(or open a PR for it, if $ReleaseBranch is protected) - then run this again."
+            "(or open a PR for it, if $ReleaseBranch is protected) - then run the build again:  $RunAgain"
         )
     }
     $running = @(Get-AppProcess $InstallDir)
     if ($running.Count -gt 0) {
         Fail "StoryForgeX is running from $InstallDir (PID $($running[0].ProcessId))." @(
             "That folder holds a build of $Version that was never made current, and this run would rebuild it.",
-            "Close that StoryForgeX, then run the build again."
+            "Close that StoryForgeX, then run the build again:  $RunAgain"
         )
     }
 }
@@ -372,6 +556,17 @@ function Write-InstallMarker {
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDir $InstallMarkerName) -Encoding UTF8
 }
 
+# Marks a version that is current as finished. The run that made it current may have died between moving the link and
+# writing the marker. While the link points at it, that does not matter; once the link moves on, nothing else says that
+# the version is installed, and a -NoBump build would take its folder for a half-built one and clean it.
+function Complete-InstallMarker {
+    param([string]$InstallDir)
+    $marker = Read-InstallMarker $InstallDir
+    if ($null -eq $marker -or $marker.complete -eq $true -or -not (Test-StableInstalled $InstallDir)) { return }
+    $marker | Add-Member -NotePropertyName 'complete' -NotePropertyValue $true -Force
+    $marker | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $InstallDir $InstallMarkerName) -Encoding UTF8
+}
+
 function Test-DirectoryHasContent {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
@@ -382,7 +577,7 @@ function Test-DirectoryHasContent {
 
 function Get-VersionedInstallDir {
     param([string]$InstallRoot, [string]$Version)
-    return Join-Path $InstallRoot "$AppName-$Version"
+    return [System.IO.Path]::Combine($InstallRoot, "$AppName-$Version")
 }
 
 # The fixed path the Start Menu shortcut and any taskbar pin target: E:\StableVersion\StoryForgeX, a
@@ -390,7 +585,7 @@ function Get-VersionedInstallDir {
 # current build.
 function Get-CurrentLinkPath {
     param([string]$InstallRoot = $DefaultInstallRoot)
-    return Join-Path (Resolve-FullPath $InstallRoot) $AppName
+    return [System.IO.Path]::Combine((Resolve-FullPath $InstallRoot), $AppName)
 }
 
 # Points the fixed path at the folder just published: creates the junction, or retargets the one an
@@ -411,6 +606,14 @@ function Set-CurrentLink {
             return $false
         }
         if ((Resolve-FullPath $existingTarget).TrimEnd('\') -ieq $targetPath) { return $true }
+        try { Complete-InstallMarker $existingTarget }
+        catch {
+            Fail "Could not mark the version that was current as finished in $(Join-Path $existingTarget $InstallMarkerName) - $($_.Exception.Message)" @(
+                "$linkPath still opens that version.",
+                "$targetPath is published but not current$NotBumped; the next run rebuilds it.",
+                "If that file is read-only, or something holds it (a virus scanner), change that. Then run the build again:  $RunAgain"
+            )
+        }
         Remove-DirectoryLink $linkPath
     }
 
@@ -434,8 +637,8 @@ function Set-CurrentLink {
         }
         Fail "Could not point $linkPath at $targetPath - $reason" @(
             $state,
-            "$targetPath is published but not current, and the version is not bumped; the next run rebuilds it.",
-            "If something holds $linkPath or $targetPath (a virus scanner, an Explorer window inside one), close it, then run the build again."
+            "$targetPath is published but not current$NotBumped; the next run rebuilds it.",
+            "If something holds $linkPath or $targetPath (a virus scanner, an Explorer window inside one), close it, then run the build again:  $RunAgain"
         )
     }
     return $true
@@ -491,7 +694,7 @@ function Get-OneOffVersion {
 # stamp must not claim a build matches its commit unless that is known.
 function Test-UncommittedChanges {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $true }
-    $changes = @(Invoke-Git @('status', '--porcelain') -Quiet)
+    $changes = @(Invoke-Git @('status', '--porcelain', '--untracked-files=normal') -Quiet)
     return ($LASTEXITCODE -ne 0) -or ($changes.Count -gt 0)
 }
 
@@ -534,7 +737,7 @@ function Get-UnpushedBump {
 # version number main is about to hand out again to a different build.
 function Assert-ReleaseReady {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        Fail "git is not on your PATH." @("The stable build commits and pushes the version bump, so it needs git.")
+        Fail "git is not on your PATH." @("A stable build is of code that is on origin/$ReleaseBranch, and only git can tell.")
     }
 
     $branch = "$(Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD') -Quiet)".Trim()
@@ -543,10 +746,11 @@ function Assert-ReleaseReady {
     }
     if ($branch -ne $ReleaseBranch) {
         Fail "You are on branch '$branch', not $ReleaseBranch." @(
-            "Stable builds are only made from $ReleaseBranch, so the version bump lands where every later build sees it.",
+            "Stable builds are only made from $ReleaseBranch, so a stable version is always code that was merged.",
             "Merge the branch, then:  git checkout $ReleaseBranch; git pull",
+            "and run the build again:  $RunAgain",
             "To try this branch's build, give it a folder of its own outside $DefaultInstallRoot - nothing is bumped or pushed:",
-            "  .\scripts\build.ps1 -InstallDir 'E:\Builds\$AppName-test'"
+            "  .\scripts\build.cmd -InstallDir $(Format-PathArgument $OneOffExample)"
         )
     }
 
@@ -554,8 +758,8 @@ function Assert-ReleaseReady {
     # not, so a new file that was never added would go into a build stamped with a commit that
     # does not contain it. bin\, obj\ and artifacts\ are ignored, so they never show up here.
     # The exit code decides, not the output: a git that fails here prints nothing to stdout, and
-    # nothing reads as "no changes".
-    $dirty = @(Invoke-Git @('status', '--porcelain') -Quiet)
+    # nothing reads as "no changes". The switch is given because git's own setting can hide untracked files.
+    $dirty = @(Invoke-Git @('status', '--porcelain', '--untracked-files=normal') -Quiet)
     if ($LASTEXITCODE -ne 0) {
         Fail "git status failed (exit code $LASTEXITCODE), so the working tree could not be checked." @(
             "Run git status yourself to see why - a damaged index or a safe.directory refusal are the usual causes."
@@ -564,14 +768,15 @@ function Assert-ReleaseReady {
     if ($dirty.Count -gt 0) {
         Fail "The working tree has uncommitted or untracked files." @(
             @("A stable build has to match a commit on $ReleaseBranch. Commit, stash, ignore or delete these first:") +
-            @($dirty | Select-Object -First 8 | ForEach-Object { "  $_" })
+            @($dirty | Select-Object -First 8 | ForEach-Object { "  $_" }) +
+            @("Then run the build again:  $RunAgain")
         )
     }
 
     Write-Note "fetching origin/$ReleaseBranch"
     Invoke-Git @('fetch', '--quiet', 'origin', $ReleaseBranch)
     if ($LASTEXITCODE -ne 0) {
-        Fail "git fetch failed." @("Check your network and GitHub login, then run this script again.")
+        Fail "git fetch failed." @("Check your network and GitHub login, then run the build again:  $RunAgain")
     }
 
     # Both directions. Behind means the build would not be of what is on origin; ahead means the
@@ -589,7 +794,7 @@ function Assert-ReleaseReady {
             "$ReleaseBranch is one commit ahead of origin/$ReleaseBranch, and that commit is the bump. Do not reset it away:",
             "the build it belongs to was published, and a reset hands the same version number out again.",
             "Push it:  git pull --rebase origin $ReleaseBranch; git push origin $ReleaseBranch",
-            "If $ReleaseBranch is protected, open a PR for the bump commit instead. Then run this script again."
+            "If $ReleaseBranch is protected, open a PR for the bump commit instead. Then run the build again:  $RunAgain"
         )
     }
     if ($bump) {
@@ -598,11 +803,11 @@ function Assert-ReleaseReady {
             "the build it belongs to was published, and a reset hands the same version number out again.",
             "Keep the other commits on a branch, leave only the bump on $ReleaseBranch, and push it:",
             "  git branch feature/<name>; git reset --hard origin/$ReleaseBranch; git cherry-pick $($bump.Commit); git push origin $ReleaseBranch",
-            "If $ReleaseBranch is protected, open a PR for the bump commit instead. Then run this script again."
+            "If $ReleaseBranch is protected, open a PR for the bump commit instead. Then run the build again:  $RunAgain"
         )
     }
     if ($behind -gt 0) {
-        Fail "$ReleaseBranch is $behind commit(s) behind origin/$ReleaseBranch." @("git pull, then run this script again.")
+        Fail "$ReleaseBranch is $behind commit(s) behind origin/$ReleaseBranch." @("git pull, then run the build again:  $RunAgain")
     }
     if ($ahead -gt 0) {
         Fail "$ReleaseBranch is $ahead commit(s) ahead of origin/$ReleaseBranch." @(
