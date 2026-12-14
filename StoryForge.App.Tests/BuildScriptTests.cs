@@ -700,7 +700,7 @@ public sealed class BuildScriptTests
     [Theory]
     [InlineData(@"C:\it's (a) test\", "\"C:\\it's (a) test\"")]
     [InlineData(@"C:\it's $HOME", @"'C:\it''s $HOME'")]
-    [InlineData(@"D:\", "\"D:\\\"")]
+    [InlineData(@"D:\", @"D:\")]
     public void AFolderInAPrintedCommand_IsQuotedForBothPrompts(string folder, string argument)
     {
         // A Command Prompt does not take single quotes off, and PowerShell changes a $ inside double ones.
@@ -875,7 +875,7 @@ public sealed class BuildScriptTests
         var root = Directory.CreateDirectory(Path.Combine(repo.Outside, "stable here")).FullName;
         var version = Marked(Path.Combine(root, "StoryForgeX-1.2.2.8"), "1.2.2.8");
         var other = Directory.CreateDirectory(Path.Combine(root, "OtherApp-1.0.0")).FullName;
-        File.WriteAllText(Path.Combine(other, "otherapp-install.json"), "{}");
+        File.WriteAllText(Path.Combine(other, "otherapp-install.json"), """{ "app": "OtherApp", "installedAt": "2026-01-01 10:00:00" }""");
         var chosen = under.Length == 0 ? root : Path.Combine(root, under);
 
         var result = repo.Build(
@@ -889,11 +889,78 @@ public sealed class BuildScriptTests
         }
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains("which is in an installed version", result.Output);
-        Assert.Contains($"holds the versions, such as {root}.", result.Output);
+        Assert.Contains($"{(under.StartsWith("OtherApp", StringComparison.Ordinal) ? other : version)} is an installed version itself", result.Output);
         Assert.Contains("Settings > Yard", result.Output);
         Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
         Assert.Equal(2, Directory.GetFileSystemEntries(version).Length);
+    }
+
+    [Fact]
+    public void AFileThatOnlyEndsLikeAMarker_DoesNotMakeAFolderAnInstalledVersion()
+    {
+        using var repo = new FakeRepo("1.2.2.8");
+        File.WriteAllText(Path.Combine(repo.Outside, "npm-install.json"), """{ "name": "tool" }""");
+
+        var result = repo.Build("-NoBump", before: repo.SavedRoot(Path.Combine(repo.Outside, "stable")));
+
+        Assert.True(result.ExitCode == 0, result.Output);
+    }
+
+    [Fact]
+    public void AStableRootWhoseLinkLeadsNowhere_GetsAReadableMessage()
+    {
+        using var repo = new FakeRepo("1.2.2.8");
+        Assert.Equal(0, repo.Build("-NoBump").ExitCode);
+        Directory.Delete(repo.VersionFolder("1.2.2.8"), recursive: true);
+
+        var result = repo.Build("-NoBump", before: repo.SavedRoot(repo.CurrentLink));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("Settings > Yard", result.Output);
+    }
+
+    [Theory]
+    [InlineData("", "$env:FAKE_COMMIT = 'def5678'", "now it is on main at def5678")]
+    [InlineData("-NoBump", "$env:FAKE_COMMIT = 'def5678'", "now it is on main at def5678")]
+    [InlineData("", "$env:FAKE_BRANCH = 'feature/x'", "now it is on feature/x at abc1234")]
+    public void ARepoThatChangedWhileTheBuildRan_GetsNothingPushed(string arguments, string change, string message)
+    {
+        // Another window commits or switches branch during the minutes of a build. The commit went out with the version,
+        // and the version landed on the other branch, while the script said it was pushed to main.
+        using var repo = new FakeRepo("1.2.2.8");
+        Assert.Equal(0, repo.Build("-NoBump").ExitCode);
+
+        var result = repo.Build(arguments, before: $"$env:FAKE_DURING_PUBLISH = \"{change.Replace("$", "`$")}\"");
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains(message, result.Output);
+        Assert.Contains(Lines(result.Output), line => line.EndsWith($@":  .\scripts\build.cmd {arguments}".TrimEnd()));
+        Assert.Equal("1.2.2.8", repo.Version);
+        Assert.Equal(repo.VersionFolder("1.2.2.8"), repo.CurrentLinkTarget);
+        Assert.DoesNotContain(repo.Calls, call => call.StartsWith("git commit") || call.StartsWith("git push"));
+    }
+
+    [Fact]
+    public void ABranchStartedDuringABuildWithoutABump_DoesNotStopIt()
+    {
+        // The commit is the same, so the build is of the right code, and nothing is committed on that branch.
+        using var repo = new FakeRepo("1.2.2.8");
+
+        var result = repo.Build("-NoBump", before: "$env:FAKE_DURING_PUBLISH = \"`$env:FAKE_BRANCH = 'feature/x'\"");
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.DoesNotContain(repo.Calls, call => call.StartsWith("git commit") || call.StartsWith("git push"));
+    }
+
+    [Fact]
+    public void OnlyTheVersion_IsCommitted()
+    {
+        // What another window has edited or staged meanwhile stays out of the commit.
+        using var repo = new FakeRepo("1.2.2.8");
+
+        Assert.Equal(0, repo.Build().ExitCode);
+
+        Assert.EndsWith("1.2.2.9 -- Directory.Build.props", Assert.Single(repo.Calls, call => call.StartsWith("git commit")));
     }
 
     [Fact]
@@ -905,7 +972,9 @@ public sealed class BuildScriptTests
         var result = repo.Build("-NoBump", before: "$env:FAKE_NO_SDK = '1'");
 
         Assert.Equal(1, result.ExitCode);
-        Assert.Contains("dotnet --version failed (exit code 145). No SDKs were found.", result.Output);
+        Assert.Contains("dotnet --version failed (exit code 145)", result.Output);
+        // What dotnet says itself, with the SDKs it has.
+        Assert.Contains("No SDKs were found.", result.Output);
         Assert.DoesNotContain("[ok] .NET SDK", result.Output);
         Assert.DoesNotContain(repo.Calls, call => call.StartsWith("dotnet "));
     }
@@ -1486,7 +1555,7 @@ public sealed class BuildScriptTests
     {
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "StoryForge.App.exe"), "x");
-        File.WriteAllText(Path.Combine(folder, "storyforgex-install.json"), $$"""{ "app": "StoryForgeX", "version": "{{version}}", "complete": true }""");
+        File.WriteAllText(Path.Combine(folder, "storyforgex-install.json"), $$"""{ "app": "StoryForgeX", "version": "{{version}}", "complete": true, "installedAt": "2026-01-01 10:00:00" }""");
         return folder;
     }
 
@@ -1627,7 +1696,7 @@ public sealed class BuildScriptTests
                 $rest = @($args | Select-Object -Skip 2)
                 Write-FakeCall "git $($rest -join ' ')"
                 switch ($rest[0]) {
-                    'rev-parse' { if ($rest -contains '--short') { 'abc1234' } elseif ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' } }
+                    'rev-parse' { if ($rest -notcontains '--abbrev-ref') { if ($env:FAKE_COMMIT) { $env:FAKE_COMMIT } else { 'abc1234' } } elseif ($env:FAKE_BRANCH) { $env:FAKE_BRANCH } else { 'main' } }
                     'rev-list'  { if ($env:FAKE_BEHIND) { "0`t2" } else { "0`t0" } }
                     'fetch'     { if ($env:FAKE_FETCH_FAILS) { $global:LASTEXITCODE = 1 } }
                     'status'    { if ($env:FAKE_DIRTY) { ' M StoryForge.App/App.xaml.cs' } }
@@ -1648,6 +1717,7 @@ public sealed class BuildScriptTests
                     if ($file -ne $env:FAKE_PUBLISH_SKIPS) { New-Item -ItemType File -Path (Join-Path $out $file) -Force | Out-Null }
                 }
                 if ($env:FAKE_PUBLISH_FAILS) { $global:LASTEXITCODE = 1 }
+                if ($env:FAKE_DURING_PUBLISH) { Invoke-Expression $env:FAKE_DURING_PUBLISH }
             }
             function Write-StartMenuShortcut {
                 param([string]$InstallDir)
@@ -1701,8 +1771,12 @@ public sealed class BuildScriptTests
         public static PwshResult RunCommon(string command) =>
             Run($". '{Path.Combine(ScriptsFolder, "_common.ps1")}'\n{command}");
 
+        /// <summary>
+        /// An error PowerShell itself raised ends the script with 99: fed through stdin, the lines after the error still ran and
+        /// ended with 0, so a script that broke down looked like one that worked. Stdin runs a block at the empty line after it.
+        /// </summary>
         public static PwshResult Run(string script) =>
-            Shell.Run("pwsh", "-NoProfile -NonInteractive -Command -", script + "\nexit $LASTEXITCODE\n");
+            Shell.Run("pwsh", "-NoProfile -NonInteractive -Command -", $"try {{\n{script}\n}} catch {{ $_ | Out-String; exit 99 }}\n\nexit $LASTEXITCODE\n");
 
         /// <summary>
         /// The test output can be anywhere - -p:BaseOutputPath is how a build dodges a DLL the running

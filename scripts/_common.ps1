@@ -104,14 +104,16 @@ function Assert-InstallRootUsable {
         Fail "Stable builds go to $InstallRoot, which is inside the repo ($RepoRoot)." (
             @("Publishing into the repo makes every later build copy the last build into itself.") + $hints)
     }
-    # <root>\<App> is easily set where <root> was meant. The builds would then lie inside an installed version. Every app's
-    # marker ends in -install.json, and the real path is walked, as that folder is a link to the version.
+    # <root>\<App> is easily set where <root> was meant. The builds would then lie inside an installed version. Any app's
+    # version counts: the marker of each of these build scripts ends like this and says when it was installed. The real
+    # path is walked, as that folder is a link to the version.
     $folder = Resolve-RealPath $InstallRoot
     while ($folder) {
-        $marker = @(Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -Force -ErrorAction SilentlyContinue)[0]
+        $marker = Get-ChildItem -LiteralPath $folder -Filter '*-install.json' -File -ErrorAction SilentlyContinue |
+            Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue) -match '"installedAt"' }
         if ($marker) {
-            Fail "Stable builds go to $InstallRoot, which is in an installed version: $($marker.FullName) is there." (
-                @("The folder to choose is the one that holds the versions, such as $([System.IO.Path]::GetDirectoryName($folder)).") + $hints)
+            Fail "Stable builds go to $InstallRoot, and $folder is an installed version itself." (
+                @("Name the folder the versions are in, not one of them: deleting that version would delete every build in it.") + $hints)
         }
         $folder = [System.IO.Path]::GetDirectoryName($folder.TrimEnd('\'))
     }
@@ -144,7 +146,8 @@ function Assert-InstallRootUsable {
 # on the way through build.cmd, \" would be a quote in the path.
 function Format-PathArgument {
     param([string]$Path)
-    if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
+    if ($Path.Length -le 3) { return $Path }   # C:\ keeps its backslash: C: alone is the current folder there
+    $Path = $Path.TrimEnd('\')
     if ($Path -match '[$`]') { return "'" + $Path.Replace("'", "''") + "'" }
     return '"' + $Path + '"'
 }
@@ -374,9 +377,19 @@ function Invoke-Git {
 # repo, that one's file would choose the SDK and the test runner here. Check $LASTEXITCODE afterwards.
 function Invoke-Dotnet {
     param([string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'   # this function's own: Windows PowerShell makes an error of redirected stderr
     Push-Location -LiteralPath $RepoRoot
     try { & dotnet @Arguments }
     finally { Pop-Location }
+}
+
+# The branch and the commit the repo is on. Asked before and after the build, which takes minutes: another window can
+# commit or switch branch meanwhile. The full commit: git makes the short one longer when the repo grows.
+function Get-CheckedOut {
+    return [pscustomobject]@{
+        Branch = "$(Invoke-Git @('rev-parse', '--abbrev-ref', 'HEAD') -Quiet)".Trim()
+        Commit = "$(Invoke-Git @('rev-parse', 'HEAD') -Quiet)".Trim()
+    }
 }
 
 # The short commit of HEAD, or '' when git is missing or this is no checkout.

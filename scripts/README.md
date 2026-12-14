@@ -56,6 +56,13 @@ beside it (`StoryForgeX-<version>-2`, `-3`, ...) and becomes the current one.
   when the tests fail. `-SkipTests` builds without both.
 - ffmpeg is not needed. Without it, the tests that render a video are passed over.
 
+### While a build runs
+
+A build takes some minutes. Do not commit or switch branches in this repo meanwhile. A stable build looks
+again before it makes the new version current: when the branch or the commit changed, it stops, nothing is
+committed or pushed, and the version that was current stays. With `-NoBump`, a new branch at the same commit
+is no problem.
+
 ### What else to know
 
 The app keeps its database, settings and reference files in `%LOCALAPPDATA%\StoryForgeX`, whichever

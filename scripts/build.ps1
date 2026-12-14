@@ -134,10 +134,12 @@ Write-Step "Checking prerequisites"
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     Fail "The .NET SDK is not on your PATH." @("Install the .NET 10 SDK from https://dotnet.microsoft.com/download")
 }
-$sdk = "$(Invoke-Dotnet @('--version'))".Trim()
-if ($LASTEXITCODE -ne 0 -or -not $sdk) {
-    Fail "The .NET SDK does not work here: dotnet --version failed (exit code $LASTEXITCODE). $sdk" @(
-        "Install the .NET 10 SDK from https://dotnet.microsoft.com/download, then run the build again:  $RunAgain",
+$sdk = Invoke-Dotnet @('--version')
+if ($LASTEXITCODE -ne 0) {
+    # dotnet.exe is there, but no SDK it can use. It says why, and lists the ones it has.
+    $sdk | Out-Host
+    Fail "The .NET SDK does not work here: dotnet --version failed (exit code $LASTEXITCODE)." @(
+        "Install the .NET 10 SDK from https://dotnet.microsoft.com/download, open a new terminal, then run the build again:  $RunAgain",
         "Nothing was built."
     )
 }
@@ -164,6 +166,7 @@ if ($stable) {
     # Branch, clean tree and origin are checked before a single file is built, so a wrong branch
     # costs seconds, not a build and a test run.
     Assert-ReleaseReady
+    $checkedOut = Get-CheckedOut
     Assert-InstallRootUsable $InstallRoot
     if ($bump) {
         $version = Get-NextVersion -Current $current -Part $Part
@@ -341,6 +344,15 @@ $shortcutDir = $InstallDir
 $running = @()
 $inStartMenu = $false
 if ($stable) {
+    # A commit made meanwhile would be pushed along with the version, unseen, and after a switch of branch the version
+    # would be committed there. The build may hold the other code too. A new branch at the same commit matters to a bump only.
+    $now = Get-CheckedOut
+    if ($now.Commit -ne $checkedOut.Commit -or ($bump -and $now.Branch -ne $checkedOut.Branch)) {
+        Fail "The repo changed while the build ran: it was on $($checkedOut.Branch) at $($checkedOut.Commit), now it is on $($now.Branch) at $($now.Commit)." @(
+            "This build committed and pushed nothing, and the version that was current still is.",
+            "Build again when the repo is back on ${ReleaseBranch} and nobody works in it:  $RunAgain"
+        )
+    }
     Write-Step "Making $version the current version"
     if (Set-CurrentLink -InstallRoot $InstallRoot -Target $InstallDir) {
         $shortcutDir = Get-CurrentLinkPath $InstallRoot
